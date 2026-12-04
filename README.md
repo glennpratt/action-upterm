@@ -140,6 +140,56 @@ upterm itself enforces the timeout: it ends the session when the time is up unle
 
 Unset or `0` means no timeout in attached mode; in detached mode it means the default of 10 minutes.
 
+## Session Limits
+
+`wait-timeout-minutes` only covers a session nobody joins. Two more limits, also enforced by upterm itself, cover the rest:
+
+- **`idle-timeout-minutes`** (default `15`): once a guest has joined, upterm ends the session after this many minutes with nobody connected. It's for a guest that did its work and left without ending the session, typically a program, which won't read a message telling it to. A terminal, a transfer, a forward, and a guest's command while it runs all count as connected, so a guest that's working is never cut off. `0` turns it off.
+- **`end-by`**: an RFC 3339 time at which upterm ends the session, whoever is connected. Use it to have the session gone before the job's own `timeout-minutes` cancels the job, with time left for the steps after it.
+
+A guest that wants the session to outlast a gap with nobody connected claims it, which turns the idle timeout off. Ending the session is then the guest's job. In the session's shell, `keep-session` does it, after asking. Over SSH, or from a program:
+
+```bash
+ssh <ssh-command target> 'upterm session set "$UPTERM_SESSION_NAME" --idle-timeout 0'
+# ... later, when done:
+ssh <ssh-command target> 'upterm session stop "$UPTERM_SESSION_NAME"'
+```
+
+`end-by` still applies after a claim. The limits, and the claim command with the session's name, are in the step's log, the job summary and detached mode's notice. When upterm ends a session for either limit, the log says which.
+
+Both need an upterm with `--idle-timeout` and `--end-at`, which no owenthereal/upterm release has yet (see [`upterm-repository`](#let-scripts-and-ai-agents-run-commands)). With an upterm that lacks them, the default idle timeout is dropped with a note in the log, and any other `idle-timeout-minutes`, or an `end-by`, fails the step before the session starts.
+
+### Work Out `end-by` From the Job's Timeout
+
+GitHub doesn't tell a job when its `timeout-minutes` runs out, so compute `end-by` in the job's first step and leave room for the steps after the session:
+
+```yaml
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      JOB_TIMEOUT_MINUTES: 60 # keep in step with timeout-minutes
+      CLEANUP_MINUTES: 10     # what the steps after the session need, and the job's setup
+    steps:
+      - name: Work out when a debug session must end
+        run: echo "UPTERM_END_BY=$(date -u -d "+$((JOB_TIMEOUT_MINUTES - CLEANUP_MINUTES)) minutes" +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+        # macOS: date -u -v+"$((JOB_TIMEOUT_MINUTES - CLEANUP_MINUTES))"M +%Y-%m-%dT%H:%M:%SZ
+      - uses: actions/checkout@v6
+      # ...
+      - uses: owenthereal/action-upterm/detached@v2
+        with:
+          end-by: ${{ env.UPTERM_END_BY }}
+```
+
+The same variable can bound the job's other long steps, for example with `timeout "$(( $(date -d "$UPTERM_END_BY" +%s) - $(date +%s) ))" make test`.
+
+### Telling an AI Agent About the Session
+
+An agent that joins over `allow-exec` sees none of the session shell's messages. Telling it the limits up front saves it from finding out the hard way. For example:
+
+> You are connected to a GitHub Actions runner through an upterm session (`<ssh-command target>`; its name is in `$UPTERM_SESSION_NAME` on the runner). It ends on its own 15 minutes after your last command finishes. If you need it across a longer gap, run `upterm session set "$UPTERM_SESSION_NAME" --idle-timeout 0` on the runner first: ending the session is then your job, with `upterm session stop "$UPTERM_SESSION_NAME"`, or `touch "$GITHUB_WORKSPACE/continue"` to let the job carry on. It ends at `end-by` regardless.
+
 ## Detached Mode
 
 By default, this Action starts an `upterm` session and waits for it to end. In detached mode, the Action starts the session, prints the connection details, and continues with the next step(s) of the workflow's job. At the end of the job, the Action waits for the session to exit.
@@ -265,7 +315,7 @@ A person can drive the shared terminal; a script or an AI agent can't. With `all
         allow-exec: true
         # --allow-exec isn't in an owenthereal/upterm release yet:
         upterm-repository: glennpratt/upterm
-        upterm-version: v0.40.1-exec.1
+        upterm-version: v0.40.1-exec.2
 ```
 
 ```bash
@@ -274,7 +324,7 @@ echo $?                          # the command's own status
 ssh <ssh-command target> 'touch "$GITHUB_WORKSPACE/continue"'   # let the job carry on
 ```
 
-Each command runs through `$SHELL -c` on the runner, with the runner's access and the step's environment, PATH included, and never touches the shared terminal. Commands don't go through `default-shell`. For many commands in a row, reuse one connection (`-o ControlMaster=auto -o ControlPath=~/.ssh/upterm-%C -o ControlPersist=10m`). Files go over `scp`/`sftp` as usual. A guest that runs a command counts as having joined, so it stops `wait-timeout-minutes` from ending the session. Not supported on Windows runners.
+Each command runs through `$SHELL -c` on the runner, with the runner's access and the step's environment, PATH included, and never touches the shared terminal. Commands don't go through `default-shell`. For many commands in a row, reuse one connection (`-o ControlMaster=auto -o ControlPath=~/.ssh/upterm-%C -o ControlPersist=10m`). Files go over `scp`/`sftp` as usual. A guest that runs a command counts as having joined, so it stops `wait-timeout-minutes` from ending the session, and as connected while the command runs, for [`idle-timeout-minutes`](#session-limits). Not supported on Windows runners.
 
 `upterm-repository` (OWNER/NAME, default `owenthereal/upterm`) is where upterm's release is downloaded from, with `upterm-version` naming the release there. The step checks that the installed upterm has `--allow-exec` and fails with a clear message if it doesn't.
 
@@ -284,6 +334,7 @@ Each command runs through `$SHELL -c` on the runner, with the runner's access an
 
 - Run `upterm session current` to see this session's own connection details from inside the SSH session.
 - Run `touch $GITHUB_WORKSPACE/continue` (see [Continue a Workflow](#continue-a-workflow)) to resume the workflow from inside the session, without needing another shell on the runner.
+- Run `keep-session` to keep the session through a gap with nobody connected (see [Session Limits](#session-limits)); ending it is then your job, with `end-session`.
 
 ### Windows Support
 

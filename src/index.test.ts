@@ -129,6 +129,8 @@ function baselineInputs(): void {
   when(core.getInput).calledWith('wait-for-session').mockReturnValue('');
   when(core.getInput).calledWith('upterm-repository').mockReturnValue('');
   when(core.getInput).calledWith('allow-exec').mockReturnValue('');
+  when(core.getInput).calledWith('idle-timeout-minutes').mockReturnValue('0');
+  when(core.getInput).calledWith('end-by').mockReturnValue('');
   when(core.getInput).calledWith('ssh-command-status').mockReturnValue('');
   when(core.getInput).calledWith('ssh-command-status-context').mockReturnValue('');
 }
@@ -409,6 +411,168 @@ describe('upterm GitHub integration', () => {
       baselineShell(endedResponse);
       await run();
       expect(createCommitStatus).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('session limits: idle-timeout-minutes and end-by', () => {
+    const launchCall = () => mockedExecShellCommand.mock.calls.map(c => c[0]).find(c => c.includes('upterm host --detach'));
+    const helpCalls = () => mockedExecShellCommand.mock.calls.filter(c => c[0].includes('upterm host --help')).length;
+    const infoLines = () => core.info.mock.calls.map(c => String(c[0]));
+    const BOTH_FLAGS = '      --end-at string         End the session at this time\n      --idle-timeout duration   Once a guest has joined\n';
+
+    /** A shell whose upterm answers `host --help` with helpText, launches, and answers info with ended. */
+    function uptermWithHelp(helpText: string, ended = endedResponse): void {
+      mockedExecShellCommand.mockImplementation(async (cmd: string) => {
+        if (cmd.includes('upterm version')) return 'Upterm version 0.40.1-exec.2\n';
+        if (cmd.includes('upterm host --help')) return helpText;
+        if (cmd.includes('upterm host')) return readySession();
+        if (cmd.includes('session info')) return ended;
+        return '';
+      });
+    }
+
+    beforeEach(() => {
+      Object.defineProperty(process, 'platform', {value: 'linux'});
+      Object.defineProperty(process, 'arch', {value: 'x64'});
+      fsWithoutExitFiles();
+    });
+
+    it('passes the default 15-minute idle timeout, and says how to keep the session, when upterm has --idle-timeout', async () => {
+      when(core.getInput).calledWith('idle-timeout-minutes').mockReturnValue('');
+      uptermWithHelp(BOTH_FLAGS);
+      await run();
+      expect(core.setFailed).not.toHaveBeenCalled();
+      expect(launchCall()).toContain(' --idle-timeout 15m');
+      expect(launchCall()).not.toContain('--end-at');
+      expect(infoLines()).toContainEqual(expect.stringContaining('the session ends after 15 minute(s) with nobody connected'));
+      expect(infoLines()).toContainEqual(expect.stringMatching(/upterm session set gha-[0-9a-f]{8} --idle-timeout 0 -- ending it is then your job: upterm session stop gha-[0-9a-f]{8}$/));
+    });
+
+    it('drops the default idle timeout with a note, and still launches, against an upterm without --idle-timeout', async () => {
+      when(core.getInput).calledWith('idle-timeout-minutes').mockReturnValue('15');
+      uptermWithHelp('      --read-only   Let guests only watch\n');
+      await run();
+      expect(core.setFailed).not.toHaveBeenCalled();
+      expect(launchCall()).not.toContain('--idle-timeout');
+      expect(infoLines()).toContainEqual(expect.stringContaining('No idle timeout: the one installed from owenthereal/upterm (upterm-version: latest) has no --idle-timeout'));
+      expect(infoLines()).not.toContainEqual(expect.stringContaining('Idle timeout:'));
+    });
+
+    it('fails before the launch when an idle timeout other than the default was asked for and upterm has no --idle-timeout', async () => {
+      when(core.getInput).calledWith('idle-timeout-minutes').mockReturnValue('5');
+      uptermWithHelp('');
+      await run();
+      expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('idle-timeout-minutes needs an upterm with --idle-timeout'));
+      expect(launchCall()).toBeUndefined();
+    });
+
+    it('passes no idle timeout, and does not ask upterm about it, for 0', async () => {
+      uptermWithHelp(BOTH_FLAGS);
+      await run();
+      expect(launchCall()).not.toContain('--idle-timeout');
+      expect(helpCalls()).toBe(0);
+    });
+
+    it('passes end-by to upterm as UTC', async () => {
+      when(core.getInput).calledWith('end-by').mockReturnValue('2099-01-02T08:30:00-05:00');
+      uptermWithHelp(BOTH_FLAGS);
+      await run();
+      expect(core.setFailed).not.toHaveBeenCalled();
+      expect(launchCall()).toContain(" --end-at '2099-01-02T13:30:00Z'");
+      expect(infoLines()).toContain('End time: the session ends at 2099-01-02T13:30:00Z, whoever is connected.');
+    });
+
+    it('fails before the launch when end-by is set and upterm has no --end-at', async () => {
+      when(core.getInput).calledWith('end-by').mockReturnValue('2099-01-02T13:30:00Z');
+      uptermWithHelp('      --idle-timeout duration\n');
+      await run();
+      expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('end-by needs an upterm with --end-at'));
+      expect(launchCall()).toBeUndefined();
+    });
+
+    it.each([
+      ['in 30m', 'end-by must be an RFC 3339 time such as 2026-12-04T18:30:00Z, got "in 30m"'],
+      ['2099-01-02', 'end-by must be an RFC 3339 time such as 2026-12-04T18:30:00Z, got "2099-01-02"'],
+      ['2099-01-02T13:30:00', 'end-by must be an RFC 3339 time such as 2026-12-04T18:30:00Z, got "2099-01-02T13:30:00"'],
+      ['2000-01-02T13:30:00Z', 'end-by 2000-01-02T13:30:00Z has already passed: no session started']
+    ])('refuses end-by %p before downloading anything', async (value, message) => {
+      when(core.getInput).calledWith('end-by').mockReturnValue(value);
+      await run();
+      expect(core.setFailed).toHaveBeenCalledWith(message);
+      expect(mockedToolCache.downloadTool).not.toHaveBeenCalled();
+    });
+
+    it.each(['-1', '1.5', 'ten', '1441'])('refuses idle-timeout-minutes %p before downloading anything', async value => {
+      when(core.getInput).calledWith('idle-timeout-minutes').mockReturnValue(value);
+      await run();
+      expect(core.setFailed).toHaveBeenCalledWith('idle-timeout-minutes must be a whole number of minutes from 0 (no idle timeout) to 1440');
+      expect(mockedToolCache.downloadTool).not.toHaveBeenCalled();
+    });
+
+    it("puts the limits in detached mode's notice, where a program that joins over exec can find them", async () => {
+      when(core.getInput).calledWith('detached').mockReturnValue('true');
+      when(core.getInput).calledWith('idle-timeout-minutes').mockReturnValue('15');
+      when(core.getInput).calledWith('end-by').mockReturnValue('2099-01-02T13:30:00Z');
+      uptermWithHelp(BOTH_FLAGS);
+      await run();
+      const notice = String(core.notice.mock.calls[0][0]);
+      expect(notice).toMatch(/^SSH: ssh user@session123\.upterm\.dev\nIdle timeout: .* --idle-timeout 0 .*\nEnd time: the session ends at 2099-01-02T13:30:00Z, whoever is connected\.$/);
+      // The wait loop's message stays the connect lines alone.
+      expect(core.saveState).toHaveBeenCalledWith('message', 'SSH: ssh user@session123.upterm.dev');
+    });
+
+    it('says why upterm ended a session for its idle timeout', async () => {
+      uptermWithHelp('', JSON.stringify({name: 'gha-3f9a1c05', status: 'ended', reason: 'idle_timeout', idleTimeout: '15m'}));
+      await run();
+      expect(infoLines()).toContain('upterm ended the session: its guests had gone, and nobody was connected for the idle timeout (15m) - see idle-timeout-minutes');
+      expect(core.warning).not.toHaveBeenCalled();
+    });
+
+    it('warns that upterm ended a session at its end time', async () => {
+      uptermWithHelp('', JSON.stringify({name: 'gha-3f9a1c05', status: 'ended', reason: 'deadline', endAt: '2099-01-02T13:30:00Z'}));
+      await run();
+      expect(core.warning).toHaveBeenCalledWith('upterm ended the session at its end time (2099-01-02T13:30:00Z), set by end-by, whoever was connected');
+    });
+
+    describe("the session shell's rc file", () => {
+      const {spawnSync} = jest.requireActual('child_process') as typeof import('child_process');
+      const bashSyntaxError = (script: string) => spawnSync('bash', ['-n'], {input: script, encoding: 'utf8'}).stderr;
+      const limited = {idleMinutes: 15, idleExplicit: false, endBy: '2099-01-02T13:30:00Z'};
+
+      it('with limits, says what they are and defines keep-session, which claims the session after asking', () => {
+        const {sessionRc} = require('.');
+        const rc: string = sessionRc(limited);
+        expect(rc).toContain('  keep-session  keep the session with nobody connected; ending it is then your job');
+        expect(rc).toContain('the session ends after 15 minute(s) with nobody connected');
+        expect(rc).toContain('The session ends at 2099-01-02T13:30:00Z, whoever is connected.');
+        expect(rc).toContain('keep-session() {');
+        expect(rc).toContain("read -r -p 'Keep the session? [y/N] ' reply");
+        expect(rc).toContain('upterm session set "$UPTERM_SESSION_NAME" --idle-timeout 0');
+        expect(rc).toContain('end-session() {');
+      });
+
+      it('without limits, has no keep-session', () => {
+        const {sessionRc} = require('.');
+        const rc: string = sessionRc({idleMinutes: 0, idleExplicit: true, endBy: ''});
+        expect(rc).not.toContain('keep-session');
+        expect(rc).not.toContain('The session ends at');
+      });
+
+      it('is valid bash, with and without limits', () => {
+        const {sessionRc} = require('.');
+        expect(bashSyntaxError(sessionRc(limited))).toBe('');
+        expect(bashSyntaxError(sessionRc({idleMinutes: 0, idleExplicit: true, endBy: ''}))).toBe('');
+      });
+
+      it('is written with the limits the launch passes', async () => {
+        when(core.getInput).calledWith('inherit-path').mockReturnValue('true');
+        when(core.getInput).calledWith('idle-timeout-minutes').mockReturnValue('7');
+        uptermWithHelp(BOTH_FLAGS);
+        await run();
+        const {sessionRc} = require('.');
+        expect(mockFs.writeFileSync).toHaveBeenCalledWith(path.join(UPTERM_DATA_DIR, 'config', 'session.bashrc'), sessionRc({idleMinutes: 7, idleExplicit: true, endBy: ''}), {mode: 0o600});
+        expect(launchCall()).toMatch(/ --idle-timeout 7m -- \/bin\/bash --noprofile --norc /);
+      });
     });
   });
 
@@ -1579,7 +1743,8 @@ describe('upterm GitHub integration', () => {
     it("hosts a loop that restarts the shell, so nothing that ends the shell ends the session, and gives the shell the action's rc file", async () => {
       when(core.getInput).calledWith('inherit-path').mockReturnValue('true');
       await run();
-      const {SESSION_RC, SESSION_LOOP} = require('.');
+      const {sessionRc, SESSION_LOOP} = require('.');
+      const SESSION_RC = sessionRc({idleMinutes: 0, idleExplicit: true, endBy: ''});
       expect(mockFs.writeFileSync).toHaveBeenCalledWith(path.join(UPTERM_DATA_DIR, 'config', 'session.bashrc'), SESSION_RC, {mode: 0o600});
       expect(mockFs.writeFileSync).toHaveBeenCalledWith(path.join(UPTERM_DATA_DIR, 'config', 'session.sh'), SESSION_LOOP, {mode: 0o600});
       expect(SESSION_LOOP).toContain('set -m');

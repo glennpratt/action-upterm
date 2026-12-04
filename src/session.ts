@@ -93,6 +93,12 @@ export interface SessionInfo {
   tunnelError?: string;
   /** When the next attempt is due, RFC 3339; absent while the tunnel is up (v0.35.0+). */
   nextAttemptAt?: string;
+  /** The idle timeout upterm holds, compact (e.g. "15m"); absent when none is set or it was turned off (upterm with --idle-timeout). */
+  idleTimeout?: string;
+  /** When upterm ends the session unless someone connects, RFC 3339: only while the idle timeout counts -- a guest has joined and nobody is connected. */
+  idleDeadline?: string;
+  /** When upterm ends the session whoever is connected, RFC 3339; absent for none (upterm with --end-at). */
+  endAt?: string;
 }
 
 export function isTerminal(status: SessionStatus): boolean {
@@ -255,12 +261,22 @@ const UNCONFIRMED = 'unconfirmed: upterm answered from its record';
  * first join claims the session for good, so once one has been seen no later
  * response - a stale record included - may bring the countdown back.
  *
+ * Once joined, the idle timeout's countdown is shown while it counts.
+ *
  * Only a daemon answer confirms the join state; anything else is labelled.
  * The seconds left are clamped at 0: teardown after the deadline fires can
  * still show it for ~16 s.
  */
 export function waitStatusLine(session: SessionInfo, joined: boolean, now: number): string {
-  if (joined) return 'Waiting for session to end';
+  if (joined) {
+    // Once joined, the idle timeout is the countdown that matters: it counts
+    // while nobody is connected. It needs no latch -- someone connecting stops
+    // it -- but a record's deadline may no longer be counting.
+    const idle = session.idleDeadline ? Date.parse(session.idleDeadline) : NaN;
+    if (isNaN(idle)) return 'Waiting for session to end';
+    const seconds = Math.max(0, Math.ceil((idle - now) / 1000));
+    return `Waiting for session to end (nobody connected: upterm ends it in at most ${seconds} more second(s) unless someone connects${session.hasLiveDetail ? '' : `, ${UNCONFIRMED}`})`;
+  }
   const confirmed = session.joinStateSource === 'daemon';
   const deadline = session.joinDeadline ? Date.parse(session.joinDeadline) : NaN;
   if (!isNaN(deadline)) {

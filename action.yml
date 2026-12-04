@@ -41,6 +41,14 @@ inputs:
     description: "If true, guests may run commands without a terminal (ssh <ssh-command target> 'cmd'), each through $SHELL -c in a process of its own with the runner's access, getting its output and exit status back: what scripts and AI agents need, since they can't drive a shared terminal. Needs an upterm with --allow-exec (see upterm-repository). Not on Windows runners."
     required: false
     default: "false"
+  idle-timeout-minutes:
+    description: "Once a guest has joined, upterm ends the session after this many minutes with nobody connected -- for a guest, often a program, that did its work and left without ending it. A guest's command counts as connected while it runs. 0 turns it off. A guest keeps the session by turning it off from inside (keep-session in the session's shell, or upterm session set $UPTERM_SESSION_NAME --idle-timeout 0), and ending it is then theirs to do. Needs an upterm with --idle-timeout (see upterm-repository); with one that has none, the default is dropped with a note and any other value fails the step."
+    required: false
+    default: "15"
+  end-by:
+    description: "An RFC 3339 time (e.g. 2026-12-04T18:30:00Z) at which upterm ends the session, whoever is connected: set it before the job's own timeout-minutes, leaving time for the steps after it. Computed by an earlier step; see the README. Needs an upterm with --end-at (see upterm-repository)."
+    required: false
+    default: ""
   ssh-command-status:
     description: "If true, publish the session's ssh command as a commit status (on the pull request's head commit, for a pull_request event), so that a program -- an AI agent, a script -- can read it while the job runs: GitHub serves the job's log only once the job has finished. Needs `permissions: statuses: write`; without it the step fails before starting a session. Marked ended when the post step stops the session."
     required: false

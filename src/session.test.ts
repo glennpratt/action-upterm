@@ -337,6 +337,21 @@ describe('waitStatusLine', () => {
     expect(waitStatusLine(live({}), true, NOW)).toBe('Waiting for session to end');
   });
 
+  it("counts down to the idle timeout's deadline once a guest has joined and gone", () => {
+    const s = live({joinStateSource: 'daemon', idleTimeout: '15m', idleDeadline: '2026-09-26T10:00:42.300Z'});
+    expect(waitStatusLine(s, true, NOW)).toBe('Waiting for session to end (nobody connected: upterm ends it in at most 43 more second(s) unless someone connects)');
+  });
+
+  it("labels an idle deadline from upterm's record as unconfirmed: it may no longer be counting", () => {
+    const s = parseSessionInfo(JSON.stringify({name: 'gha-1', status: 'ready', idleTimeout: '15m', idleDeadline: '2026-09-26T10:00:30Z'}));
+    expect(waitStatusLine(s, true, NOW)).toBe(`Waiting for session to end (nobody connected: upterm ends it in at most 30 more second(s) unless someone connects, ${UNCONFIRMED})`);
+  });
+
+  it('shows no idle countdown before a guest has joined, nor one while someone is connected', () => {
+    expect(waitStatusLine(live({joinStateSource: 'daemon', idleTimeout: '15m'}), true, NOW)).toBe('Waiting for session to end');
+    expect(waitStatusLine(live({joinStateSource: 'daemon', idleTimeout: '15m'}), false, NOW)).toBe('Waiting for session to end');
+  });
+
   it('treats an unparseable deadline as no deadline, never printing NaN', () => {
     const line = waitStatusLine(live({joinStateSource: 'daemon', joinDeadline: 'soon'}), false, NOW);
     expect(line).toBe('Waiting for session to end');

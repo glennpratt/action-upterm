@@ -39,6 +39,12 @@ const UNKNOWN_POLL_WARN_INTERVAL = 12;
 // ~30s at the 5s poll interval; then the wait reports what it has.
 const ENDING_OUTCOME_POLLS = 6;
 const SUPPORTED_UPTERM_ARCHITECTURES = ['amd64', 'arm64'] as const;
+// idle-timeout-minutes' default in action.yml; also what an empty value means.
+const DEFAULT_IDLE_TIMEOUT_MINUTES = 15;
+// end-by: an RFC 3339 time with a date, a time and an offset. Date.parse alone
+// accepts far more (dates without times, local times), and a local time would
+// mean whatever the runner's time zone says.
+const RFC3339_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/i;
 
 // Continue file paths - users can touch either location to exit the session
 // /continue may require sudo, but $GITHUB_WORKSPACE/continue never does
@@ -364,6 +370,46 @@ function validateInputs(): void {
   // configuration error, and the README promises it surfaces at startup.
   const knownHosts = knownHostsFor(uptermServer, core.getInput('known-hosts'));
   if (knownHosts instanceof Error) throw knownHosts;
+
+  sessionLimitsInput();
+}
+
+/** The session limits this run asks upterm for. */
+export interface SessionLimits {
+  /** idle-timeout-minutes; 0 for none. */
+  idleMinutes: number;
+  /** Whether idle-timeout-minutes was set to something other than its default. */
+  idleExplicit: boolean;
+  /** end-by as UTC RFC 3339, or '' for none. */
+  endBy: string;
+}
+
+/**
+ * idle-timeout-minutes and end-by, checked. Throws for a value that isn't one,
+ * and for an end-by already past: upterm would refuse it at the launch, after
+ * the download.
+ */
+function sessionLimitsInput(now = Date.now()): SessionLimits {
+  const rawIdle = core.getInput('idle-timeout-minutes').trim();
+  const idleMinutes = rawIdle === '' ? DEFAULT_IDLE_TIMEOUT_MINUTES : Number(rawIdle);
+  if (!/^\d*$/.test(rawIdle) || !Number.isInteger(idleMinutes) || idleMinutes > 1440) {
+    throw new Error('idle-timeout-minutes must be a whole number of minutes from 0 (no idle timeout) to 1440');
+  }
+
+  const rawEndBy = core.getInput('end-by').trim();
+  let endBy = '';
+  if (rawEndBy) {
+    const at = Date.parse(rawEndBy);
+    if (!RFC3339_PATTERN.test(rawEndBy) || isNaN(at)) {
+      throw new Error(`end-by must be an RFC 3339 time such as 2026-12-04T18:30:00Z, got "${rawEndBy}"`);
+    }
+    if (at <= now) {
+      throw new Error(`end-by ${rawEndBy} has already passed: no session started`);
+    }
+    endBy = new Date(at).toISOString().replace(/\.000Z$/, 'Z');
+  }
+
+  return {idleMinutes, idleExplicit: idleMinutes !== DEFAULT_IDLE_TIMEOUT_MINUTES, endBy};
 }
 
 export async function run() {
@@ -409,14 +455,17 @@ export async function run() {
 
     await installDependencies();
     await assertSupportedUptermVersion();
-    await assertAllowExecSupported();
+    const requested = sessionLimitsInput();
+    const help = core.getInput('allow-exec') === 'true' || requested.idleMinutes > 0 || requested.endBy ? await uptermHostHelp() : '';
+    assertAllowExecSupported(help);
+    const limits = supportedSessionLimits(requested, help);
     const continueFilesAtLaunch = snapshotContinueFiles();
-    const session = await startUptermSession(allowedUsers);
+    const session = await startUptermSession(allowedUsers, limits);
     await sshStatus?.ready(session.sshCommand ?? '');
     sshStatusReady = true;
 
     if (core.getInput('detached') === 'true') {
-      await runDetachedMode(session, continueFilesAtLaunch);
+      await runDetachedMode(session, continueFilesAtLaunch, limits);
       return;
     }
 
@@ -606,8 +655,19 @@ function hostedCommand(sessionLoopArg: string, sessionRcArg: string): string {
  * Ctrl-D only restart the shell (see SESSION_LOOP), so neither can end the
  * session by accident -- in a shared session, Ctrl-D is what a guest who
  * means to leave types.
+ *
+ * With an idle timeout it says so, and defines keep-session, which claims the
+ * session: it turns the idle timeout off, and ending the session is then the
+ * claimant's job. With an end time it says when.
  */
-export const SESSION_RC = `# Written by action-upterm for this session's shell, in place of ~/.bashrc.
+export function sessionRc(limits: SessionLimits): string {
+  const idleLines = limits.idleMinutes
+    ? `  keep-session  keep the session with nobody connected; ending it is then your job
+Once a guest has joined, the session ends after ${limits.idleMinutes} minute(s) with nobody connected.
+`
+    : '';
+  const endLine = limits.endBy ? `The session ends at ${limits.endBy}, whoever is connected.\n` : '';
+  return `# Written by action-upterm for this session's shell, in place of ~/.bashrc.
 # It leaves PATH as the workflow step had it.
 cat <<'UPTERM_MOTD'
 
@@ -617,10 +677,10 @@ This is a shared upterm session on a GitHub Actions runner.
                 let the workflow continue: the session stays up until the job ends,
                 or ends now if the job is already at its end
   end-session   end the session for everyone
-exit and Ctrl-D only restart this shell.
-
+${idleLines}exit and Ctrl-D only restart this shell.
+${endLine}
 UPTERM_MOTD
-end-session() {
+${limits.idleMinutes ? KEEP_SESSION_FN : ''}end-session() {
   local reply
   if [ -z "\${UPTERM_SESSION_NAME:-}" ]; then
     echo 'end-session: UPTERM_SESSION_NAME is not set, so there is no session to end.' >&2
@@ -633,9 +693,27 @@ end-session() {
   esac
 }
 `;
+}
+
+/** keep-session, for sessionRc() with an idle timeout. */
+const KEEP_SESSION_FN = `keep-session() {
+  local reply
+  if [ -z "\${UPTERM_SESSION_NAME:-}" ]; then
+    echo 'keep-session: UPTERM_SESSION_NAME is not set, so there is no session to keep.' >&2
+    return 1
+  fi
+  echo 'keep-session turns off the idle timeout: the session then stays up with nobody connected,'
+  echo 'until the job ends. Ending it is your job: end-session, or touch the continue file.'
+  read -r -p 'Keep the session? [y/N] ' reply || return 1
+  case $reply in
+    [yY]*) upterm session set "$UPTERM_SESSION_NAME" --idle-timeout 0 ;;
+    *) echo 'Not changed.' ;;
+  esac
+}
+`;
 
 /**
- * The command the session hosts with inherit-path, given SESSION_RC's path.
+ * The command the session hosts with inherit-path, given sessionRc()'s path.
  * upterm ends the session when its command exits, so this keeps a shell
  * running: one that exits -- exit, Ctrl-D, a crash, a kill -- is replaced by a
  * new one. The session ends deliberately instead: end-session, the post step,
@@ -738,26 +816,80 @@ function allowExecFlag(): string {
   return core.getInput('allow-exec') === 'true' ? ' --allow-exec' : '';
 }
 
+/** ` --idle-timeout Nm` and ` --end-at T` for the limits, nothing for none. */
+function sessionLimitFlags(limits: SessionLimits): string {
+  return (limits.idleMinutes ? ` --idle-timeout ${limits.idleMinutes}m` : '') + (limits.endBy ? ` --end-at ${shellEscape(limits.endBy)}` : '');
+}
+
+/**
+ * `upterm host --help`, for the flags that no upterm release from
+ * owenthereal/upterm has yet: the binary is asked, not its version. Empty if
+ * it fails.
+ */
+async function uptermHostHelp(): Promise<string> {
+  try {
+    return await execShellCommand('upterm host --help', {quiet: true});
+  } catch (error) {
+    core.debug(`upterm host --help failed: ${error}`);
+    return '';
+  }
+}
+
+/** Where upterm came from, for a message saying it lacks a flag. */
+function uptermOrigin(): string {
+  return `the one installed from ${uptermRepository()} (upterm-version: ${core.getInput('upterm-version') || 'latest'})`;
+}
+
 /**
  * Refuse allow-exec against an upterm that has no --allow-exec, before the
  * launch: upterm would reject the unknown flag there, with a message about the
- * flag rather than about which upterm to use. No upterm release from
- * owenthereal/upterm has it yet, so this asks the binary, not the version.
+ * flag rather than about which upterm to use.
  */
-async function assertAllowExecSupported(): Promise<void> {
+function assertAllowExecSupported(help: string): void {
   if (core.getInput('allow-exec') !== 'true') return;
-  let help = '';
-  try {
-    help = await execShellCommand('upterm host --help', {quiet: true});
-  } catch (error) {
-    core.debug(`upterm host --help failed: ${error}`);
-  }
   if (!help.includes('--allow-exec')) {
-    throw new Error(
-      `allow-exec needs an upterm with --allow-exec, and the one installed from ${uptermRepository()} (upterm-version: ${core.getInput('upterm-version') || 'latest'}) has none. ` +
-        'Set upterm-repository and upterm-version to a release that has it.'
+    throw new Error(`allow-exec needs an upterm with --allow-exec, and ${uptermOrigin()} has none. Set upterm-repository and upterm-version to a release that has it.`);
+  }
+}
+
+/**
+ * The limits the installed upterm can enforce. end-by, or an idle timeout set
+ * to anything but its default, against an upterm without the flag fails before
+ * the launch, as allow-exec does: the workflow asked for a limit it would not
+ * get. The default idle timeout is dropped with a note instead, so that an
+ * upterm release without --idle-timeout still works as before.
+ */
+function supportedSessionLimits(requested: SessionLimits, help: string): SessionLimits {
+  const limits = {...requested};
+  const fix = 'Set upterm-repository and upterm-version to a release that has it';
+  if (limits.endBy && !help.includes('--end-at')) {
+    throw new Error(`end-by needs an upterm with --end-at, and ${uptermOrigin()} has none. ${fix}, or remove end-by.`);
+  }
+  if (limits.idleMinutes && !help.includes('--idle-timeout')) {
+    if (limits.idleExplicit) {
+      throw new Error(`idle-timeout-minutes needs an upterm with --idle-timeout, and ${uptermOrigin()} has none. ${fix}, or set idle-timeout-minutes to 0.`);
+    }
+    core.info(`No idle timeout: ${uptermOrigin()} has no --idle-timeout, so the session is not ended when its guests have gone.`);
+    limits.idleMinutes = 0;
+  }
+  return limits;
+}
+
+/**
+ * The session's limits, for whoever joins, in the log, the job summary and
+ * detached mode's notice: a program that joined over exec reads none of the
+ * session shell's message, so this is where it learns how to keep the session.
+ */
+export function limitsLines(limits: SessionLimits, name: string): string[] {
+  const lines: string[] = [];
+  if (limits.idleMinutes) {
+    lines.push(
+      `Idle timeout: once a guest has joined, the session ends after ${limits.idleMinutes} minute(s) with nobody connected (a guest's command counts while it runs). ` +
+        `To keep it, run: upterm session set ${name} --idle-timeout 0 -- ending it is then your job: upterm session stop ${name}`
     );
   }
+  if (limits.endBy) lines.push(`End time: the session ends at ${limits.endBy}, whoever is connected.`);
+  return lines;
 }
 
 /**
@@ -784,7 +916,7 @@ function launchJoinTimeoutFlag(): string {
  * outlives this step on every platform without help (see the Windows notes in
  * ARCHITECTURE.md), and the runner's orphan sweep reaps it at the end of the job.
  */
-async function launchSession(uptermServer: string, allowedUsers: string[]): Promise<SessionInfo> {
+async function launchSession(uptermServer: string, allowedUsers: string[], limits: SessionLimits): Promise<SessionInfo> {
   const dirs = getUptermDirs();
   fs.mkdirSync(dirs.runtime, {recursive: true});
   fs.mkdirSync(dirs.state, {recursive: true});
@@ -808,7 +940,7 @@ async function launchSession(uptermServer: string, allowedUsers: string[]): Prom
   // `win32 ? toMsys2Path : toShellPath` here.
   fs.writeFileSync(path.join(dirs.config, 'known_hosts'), knownHosts + '\n', {mode: 0o600});
   const knownHostsArg = `${xdg.config}/known_hosts`;
-  fs.writeFileSync(path.join(dirs.config, 'session.bashrc'), SESSION_RC, {mode: 0o600});
+  fs.writeFileSync(path.join(dirs.config, 'session.bashrc'), sessionRc(limits), {mode: 0o600});
   fs.writeFileSync(path.join(dirs.config, 'session.sh'), SESSION_LOOP, {mode: 0o600});
   const sessionRcArg = `${xdg.config}/session.bashrc`;
   const sessionLoopArg = `${xdg.config}/session.sh`;
@@ -821,7 +953,7 @@ async function launchSession(uptermServer: string, allowedUsers: string[]): Prom
   // read it, and nothing after the launch does.
   delete process.env['INPUT_GITHUB-TOKEN'];
   // getSessionName() is gha- + 8 hex characters: shell-safe by construction.
-  const cmd = `upterm host --detach --accept --output json --name ${getSessionName()} --known-hosts ${shellEscape(knownHostsArg)} --server ${shellEscape(uptermServer)}${auth}${allowExecFlag()}${launchJoinTimeoutFlag()}${hostedCommand(sessionLoopArg, sessionRcArg)}`;
+  const cmd = `upterm host --detach --accept --output json --name ${getSessionName()} --known-hosts ${shellEscape(knownHostsArg)} --server ${shellEscape(uptermServer)}${auth}${allowExecFlag()}${launchJoinTimeoutFlag()}${sessionLimitFlags(limits)}${hostedCommand(sessionLoopArg, sessionRcArg)}`;
 
   core.info(`Creating a new session. Connecting to upterm server ${uptermServer}`);
   // Evidence for the post step that there may be a session to stop. Saved
@@ -962,7 +1094,7 @@ async function pollSession(): Promise<PollResult> {
   }
 }
 
-async function outputSshCommand(session: SessionInfo): Promise<string | null> {
+async function outputSshCommand(session: SessionInfo, limits: string[]): Promise<string | null> {
   const sshCommand = session.sshCommand;
   if (!sshCommand) {
     core.warning('Upterm reported a session without an SSH command');
@@ -984,19 +1116,20 @@ async function outputSshCommand(session: SessionInfo): Promise<string | null> {
   try {
     const summary = core.summary.addHeading('Upterm SSH Connection');
     if (joinCommand) summary.addRaw('Join:', true).addCodeBlock(joinCommand, 'bash').addRaw('SSH:', true);
-    await summary
-      .addCodeBlock(sshCommand, 'bash')
-      .addRaw(`\n\nConnect with: ${joinCommand ? `<code>${joinCommand}</code> or ` : ''}<code>${sshCommand}</code>`)
-      .write();
+    summary.addCodeBlock(sshCommand, 'bash').addRaw(`\n\nConnect with: ${joinCommand ? `<code>${joinCommand}</code> or ` : ''}<code>${sshCommand}</code>`);
+    if (limits.length) summary.addList(limits);
+    await summary.write();
   } catch (error) {
     core.debug(`Could not write the job summary: ${error}`);
   }
   return sshCommand;
 }
 
-async function startUptermSession(allowedUsers: string[]): Promise<SessionInfo> {
-  const session = await launchSession(core.getInput('upterm-server'), allowedUsers);
-  await outputSshCommand(session);
+async function startUptermSession(allowedUsers: string[], limits: SessionLimits): Promise<SessionInfo> {
+  const session = await launchSession(core.getInput('upterm-server'), allowedUsers, limits);
+  const lines = limitsLines(limits, getSessionName());
+  await outputSshCommand(session, lines);
+  for (const line of lines) core.info(line);
   return session;
 }
 
@@ -1011,6 +1144,14 @@ function logSessionEnded(session: SessionInfo): void {
   if (session.reason === 'join_timeout') {
     core.warning(`Timed out waiting for client to connect${session.joinTimeout ? ` (join timeout ${session.joinTimeout})` : ''}`);
     core.info('Upterm session timed out - no client connected within the specified wait-timeout-minutes');
+    return;
+  }
+  if (session.reason === 'idle_timeout') {
+    core.info(`upterm ended the session: its guests had gone, and nobody was connected for the idle timeout${session.idleTimeout ? ` (${session.idleTimeout})` : ''} - see idle-timeout-minutes`);
+    return;
+  }
+  if (session.reason === 'deadline') {
+    core.warning(`upterm ended the session at its end time${session.endAt ? ` (${session.endAt})` : ''}, set by end-by, whoever was connected`);
     return;
   }
   core.info("Exiting debugging session: 'upterm' quit");
@@ -1251,7 +1392,7 @@ async function waitForSession(message: string, atLaunch: ContinueFilesSnapshot, 
   }
 }
 
-async function runDetachedMode(session: SessionInfo, continueFilesAtLaunch: ContinueFilesSnapshot): Promise<void> {
+async function runDetachedMode(session: SessionInfo, continueFilesAtLaunch: ContinueFilesSnapshot, limits: SessionLimits): Promise<void> {
   core.debug('Entering detached mode');
 
   // launchSession() already proved this session has a usable connect string.
@@ -1261,7 +1402,7 @@ async function runDetachedMode(session: SessionInfo, continueFilesAtLaunch: Cont
   // Emit the notice once; use plain text for the post-action loop
   // to avoid creating duplicate annotations in the GitHub Actions UI.
   const message = connectLines(session);
-  core.notice(message);
+  core.notice([message, ...limitsLines(limits, getSessionName())].join('\n'));
 
   // Save state for the POST action
   core.saveState('message', message);
