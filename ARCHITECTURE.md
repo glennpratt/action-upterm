@@ -131,6 +131,8 @@ shellEscape("user's file")    // => "'user'\''s file'"
 
 ## Platform-Specific Considerations
 
+An `upterm` already on `PATH` replaces the download on every platform when neither `upterm-version` nor `upterm-repository` is set (`preinstalledUpterm()`, which asks bash `command -v upterm`, the same bash every upterm call goes through). Nothing is downloaded, added to `PATH` or copied into MSYS2: bash already finds it, so the hosted shell does too. The binary's path goes in the log, and in the version gate's and flag checks' messages (`uptermSource`), which still apply.
+
 ### Linux
 
 **Characteristics:**

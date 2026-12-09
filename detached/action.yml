@@ -31,7 +31,7 @@ inputs:
     required: false
     default: ""
   upterm-version:
-    description: "Upterm version/tag to install (e.g., v0.32.0). Requires v0.32.0 or newer. Defaults to latest when unset."
+    description: "Upterm version/tag to install (e.g., v0.32.0). Requires v0.32.0 or newer. Defaults to latest when unset; with this and upterm-repository unset, an upterm already on PATH is used and nothing is downloaded."
     required: false
   upterm-repository:
     description: "GitHub repository (OWNER/NAME) to download upterm's release from, for a fork's build. Defaults to owenthereal/upterm. upterm-version names the release in it."

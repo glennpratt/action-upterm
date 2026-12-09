@@ -97,7 +97,7 @@ A bare host pattern (`@cert-authority host ...`) matches port 22 only; any other
 
 ## Pin a Specific Upterm Version
 
-By default, the action downloads the latest Upterm release directly from GitHub. To pin a specific release (for example, `v0.32.0`), provide the optional `upterm-version` input:
+By default, the action downloads the latest Upterm release directly from GitHub (unless upterm is already on `PATH`: see [below](#use-an-upterm-already-on-path)). To pin a specific release (for example, `v0.32.0`), provide the optional `upterm-version` input:
 
 ```yaml
 name: CI
@@ -115,6 +115,22 @@ jobs:
 
 - Works on all platforms (Linux, macOS, and Windows).
 - **Upterm versions below `v0.32.0` are refused.** v0.32.0 is the first release whose daemon enforces a join timeout set after the session started (`upterm session set`), which the timeout behavior below depends on; the action fails fast at startup against an older (or unparseable) version. For upterm v0.31, pin `owenthereal/action-upterm@v2.0.0`; for anything older, `@v1`.
+
+## Use an upterm Already on PATH
+
+If neither `upterm-version` nor `upterm-repository` is set and `upterm` is already on `PATH`, the action uses it and downloads nothing; the log names the binary. This suits a container image that ships upterm, or a build that only some other source has, such as a repository on GitHub Enterprise Server that the job's token cannot read: install it in the image, or in an earlier step that adds it to `$GITHUB_PATH`, and the action needs no input for it.
+
+```yaml
+    - name: Install upterm from an internal release
+      run: |
+        gh release download v0.40.1-exec.2 -R ghes.example.com/tools/upterm -p 'upterm_linux_amd64.tar.gz' -O - | tar -xz -C "$RUNNER_TEMP" upterm
+        echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      env:
+        GH_ENTERPRISE_TOKEN: ${{ secrets.UPTERM_RELEASE_TOKEN }}
+    - uses: owenthereal/action-upterm@v2
+```
+
+It is found the way every upterm call finds it, through bash (MSYS2's login shell on Windows), so it is also what the session's shell runs. It still has to pass the version gate, and the `upterm host --help` checks for `allow-exec`, `idle-timeout-minutes` and `end-by`. Setting `upterm-version` or `upterm-repository` downloads that build instead, whatever is on `PATH`.
 
 ## Shut Down the Server if No User Connects
 

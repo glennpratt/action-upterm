@@ -149,6 +149,8 @@ function baselineShell(...sessionResponses: string[]): void {
   const queue = sessionResponses.length ? [...sessionResponses] : [readySession()];
   mockedExecShellCommand.mockImplementation(async (cmd: string) => {
     if (cmd.includes('upterm version')) return 'Upterm version 0.32.0\n';
+    // No upterm on PATH: the action downloads one.
+    if (cmd === 'command -v upterm') throw new ShellCommandError('Command failed with exit code 1: command -v upterm', 1);
     if (cmd.includes('upterm host') || cmd.includes('session info')) return queue.length > 1 ? (queue.shift() as string) : queue[0];
     return 'foobar';
   });
@@ -650,7 +652,7 @@ describe('upterm GitHub integration', () => {
 
       await run();
 
-      expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('requires upterm >= v0.32.0 (found v0.31.0)'));
+      expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('requires upterm >= v0.32.0 (found v0.31.0 in the one installed from owenthereal/upterm'));
       expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('owenthereal/action-upterm@v2.0.0'));
       expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('owenthereal/action-upterm@v1'));
       expect(mockedExecShellCommand).not.toHaveBeenCalledWith(expect.stringContaining('upterm host'), expect.anything());
@@ -661,8 +663,8 @@ describe('upterm GitHub integration', () => {
 
       await run();
 
-      expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('Could not determine the installed upterm version'));
-      expect(mockedExecShellCommand).not.toHaveBeenCalledWith(expect.stringContaining('upterm host'));
+      expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('Could not determine the version of the one installed from owenthereal/upterm'));
+      expect(mockedExecShellCommand).not.toHaveBeenCalledWith(expect.stringContaining('upterm host --detach'), expect.anything());
     });
 
     it('fails with a contextual message when the version check itself cannot run', async () => {
@@ -675,7 +677,7 @@ describe('upterm GitHub integration', () => {
 
       await run();
 
-      expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('Failed to check the installed upterm version'));
+      expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('Failed to check the version of the one installed from owenthereal/upterm'));
     });
   });
 
@@ -698,7 +700,7 @@ describe('upterm GitHub integration', () => {
     expect(core.addPath).toHaveBeenCalledWith(EXTRACT_DIR);
 
     // Check dependency installation: upterm is copied onto the MSYS2 PATH (/usr/bin).
-    expect(mockedExecShellCommand).toHaveBeenNthCalledWith(1, `cp '${EXTRACT_DIR}/upterm.exe' /usr/bin/upterm.exe`);
+    expect(mockedExecShellCommand).toHaveBeenNthCalledWith(2, `cp '${EXTRACT_DIR}/upterm.exe' /usr/bin/upterm.exe`);
 
     expect(core.info).toHaveBeenCalledWith('Creating a new session. Connecting to upterm server ssh://myserver:22');
     expect(core.info).toHaveBeenCalledWith(expect.stringContaining('SSH command available as output'));
@@ -828,7 +830,7 @@ describe('upterm GitHub integration', () => {
     expect(mockedToolCache.extractTar).toHaveBeenCalledWith(DOWNLOAD_PATH);
     expect(core.addPath).toHaveBeenCalledWith(EXTRACT_DIR);
 
-    expect(mockedExecShellCommand).toHaveBeenNthCalledWith(1, `cp '${EXTRACT_DIR}/upterm.exe' /usr/bin/upterm.exe`);
+    expect(mockedExecShellCommand).toHaveBeenNthCalledWith(2, `cp '${EXTRACT_DIR}/upterm.exe' /usr/bin/upterm.exe`);
 
     expect(core.info).toHaveBeenCalledWith('Creating a new session. Connecting to upterm server ssh://myserver:22');
     expect(core.info).toHaveBeenCalledWith(expect.stringContaining('SSH command available as output'));
@@ -847,7 +849,6 @@ describe('upterm GitHub integration', () => {
     when(core.getInput).calledWith('wait-timeout-minutes').mockReturnValue('');
     when(core.getInput).calledWith('upterm-server').mockReturnValue('ssh://myserver:22');
 
-    mockedExecShellCommand.mockReturnValue(Promise.resolve('foobar'));
     await run();
 
     expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('Failed to install dependencies on linux: Error: Unsupported architecture for upterm: unknown. Only x64 and arm64 are supported.'));
@@ -865,7 +866,6 @@ describe('upterm GitHub integration', () => {
     when(core.getInput).calledWith('wait-timeout-minutes').mockReturnValue('');
     when(core.getInput).calledWith('upterm-server').mockReturnValue('ssh://myserver:22');
 
-    mockedExecShellCommand.mockReturnValue(Promise.resolve('foobar'));
     await run();
 
     expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('Failed to install dependencies on win32: Error: Unsupported architecture for upterm: unknown. Only x64 and arm64 are supported.'));
@@ -957,11 +957,82 @@ describe('upterm GitHub integration', () => {
     when(core.getInput).calledWith('upterm-server').mockReturnValue('ssh://myserver:22');
     when(core.getInput).calledWith('wait-timeout-minutes').mockReturnValue('');
 
-    mockedExecShellCommand.mockRejectedValueOnce(new Error('Installation failed'));
+    const shell = mockedExecShellCommand.getMockImplementation() as typeof mockedExecShellCommand;
+    mockedExecShellCommand.mockImplementation(async (cmd: string) => {
+      if (cmd.includes('/usr/bin/upterm.exe')) throw new Error('Installation failed');
+      return shell(cmd);
+    });
 
     await run();
 
     expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('Failed to install dependencies on win32: Error: Installation failed'));
+  });
+
+  describe('an upterm already on PATH', () => {
+    function uptermOnPath(version = '0.40.1-exec.2'): void {
+      const shell = mockedExecShellCommand.getMockImplementation() as typeof mockedExecShellCommand;
+      mockedExecShellCommand.mockImplementation(async (cmd: string) => {
+        if (cmd === 'command -v upterm') return '/nix/store/abc-upterm/bin/upterm\n';
+        if (cmd.includes('upterm version')) return `Upterm version ${version}\n`;
+        return shell(cmd);
+      });
+    }
+
+    it('is used, and nothing is downloaded, when upterm-version and upterm-repository are unset', async () => {
+      uptermOnPath();
+
+      await run();
+
+      expect(mockedToolCache.downloadTool).not.toHaveBeenCalled();
+      expect(core.addPath).not.toHaveBeenCalled();
+      expect(core.info).toHaveBeenCalledWith(expect.stringContaining('Using the upterm on PATH (/nix/store/abc-upterm/bin/upterm)'));
+      expect(mockedExecShellCommand).toHaveBeenCalledWith(expect.stringContaining('upterm host --detach'), expect.anything());
+      expect(core.setFailed).not.toHaveBeenCalled();
+    });
+
+    it('is not copied into MSYS2 on Windows: bash already finds it', async () => {
+      Object.defineProperty(process, 'platform', {value: 'win32'});
+      Object.defineProperty(process, 'arch', {value: 'x64'});
+      uptermOnPath();
+
+      await run();
+
+      expect(mockedToolCache.downloadTool).not.toHaveBeenCalled();
+      expect(mockedExecShellCommand).not.toHaveBeenCalledWith(expect.stringContaining('/usr/bin/upterm.exe'));
+    });
+
+    it.each([
+      ['upterm-version', 'v0.40.1-exec.2'],
+      ['upterm-repository', 'glennpratt/upterm']
+    ])('is ignored when %s is set: that build is downloaded', async (input, value) => {
+      uptermOnPath();
+      when(core.getInput).calledWith(input).mockReturnValue(value);
+
+      await run();
+
+      expect(mockedExecShellCommand).not.toHaveBeenCalledWith('command -v upterm');
+      expect(mockedToolCache.downloadTool).toHaveBeenCalled();
+    });
+
+    it('still has to pass the version gate, which names where it came from', async () => {
+      uptermOnPath('0.31.0');
+
+      await run();
+
+      expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('(found v0.31.0 in the upterm on PATH (/nix/store/abc-upterm/bin/upterm))'));
+      expect(mockedExecShellCommand).not.toHaveBeenCalledWith(expect.stringContaining('upterm host --detach'), expect.anything());
+    });
+
+    it('is named when it lacks a flag an input needs', async () => {
+      uptermOnPath();
+      when(core.getInput).calledWith('allow-exec').mockReturnValue('true');
+      const shell = mockedExecShellCommand.getMockImplementation() as typeof mockedExecShellCommand;
+      mockedExecShellCommand.mockImplementation(async (cmd: string) => (cmd.includes('host --help') ? 'Usage: upterm host [flags]\n' : shell(cmd)));
+
+      await run();
+
+      expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('the upterm on PATH (/nix/store/abc-upterm/bin/upterm) has none'));
+    });
   });
 
   it('keeps polling when the session lookup keeps failing instead of ending the session', async () => {
@@ -2627,7 +2698,7 @@ describe('upterm GitHub integration', () => {
       expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('TMP/TEMP'));
       // Names each measured path and its length.
       expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('107 bytes'));
-      expect(mockedExecShellCommand).not.toHaveBeenCalledWith(expect.stringContaining('upterm host'));
+      expect(mockedExecShellCommand).not.toHaveBeenCalledWith(expect.stringContaining('upterm host --detach'), expect.anything());
       expect(core.saveState).not.toHaveBeenCalledWith('sessionStarted', 'true');
       expect(mockFs.mkdtempSync).not.toHaveBeenCalledWith(expect.stringContaining('upterm-rt-'));
     });

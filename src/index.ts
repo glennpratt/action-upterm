@@ -480,8 +480,36 @@ export async function run() {
   }
 }
 
+/**
+ * The upterm already on PATH, as bash finds it, when neither upterm-version nor
+ * upterm-repository asks for a particular build; null to download one. Lets a
+ * container image or an earlier step supply upterm - from a GitHub Enterprise
+ * Server repository, say - without the workflow saying where it is. Found
+ * through the same bash every upterm call uses, so it's the binary those calls
+ * and the hosted shell run; the version gate and the flag checks still apply.
+ */
+async function preinstalledUpterm(): Promise<string | null> {
+  if (core.getInput('upterm-version').trim() || core.getInput('upterm-repository').trim()) return null;
+  try {
+    return (await execShellCommand('command -v upterm')).trim() || null;
+  } catch {
+    // command -v exits 1 for a name it can't find.
+    return null;
+  }
+}
+
+/** Where the upterm this run uses came from, for messages; set by installDependencies(). */
+let uptermSource = '';
+
 async function installDependencies(): Promise<void> {
   core.debug('Installing dependencies');
+  const preinstalled = await preinstalledUpterm();
+  if (preinstalled) {
+    uptermSource = `the upterm on PATH (${preinstalled})`;
+    core.info(`Using ${uptermSource}: upterm-version and upterm-repository are unset, so nothing is downloaded`);
+    return;
+  }
+  uptermSource = `the one installed from ${uptermRepository()} (upterm-version: ${core.getInput('upterm-version') || 'latest'})`;
   const platformHandlers = {
     linux: async () => {
       const archiveUrl = getUptermDownloadUrl('linux', process.arch);
@@ -570,7 +598,7 @@ async function assertSupportedUptermVersion(): Promise<void> {
   try {
     output = await execShellCommand('upterm version');
   } catch (error) {
-    throw new Error(`Failed to check the installed upterm version: ${error}\n\nEnsure upterm was installed successfully and is executable on PATH.`);
+    throw new Error(`Failed to check the version of ${uptermSource}: ${error}\n\nEnsure upterm was installed successfully and is executable on PATH.`);
   }
 
   const version = parseUptermVersion(output);
@@ -579,12 +607,12 @@ async function assertSupportedUptermVersion(): Promise<void> {
   // Refused, not warned about: an unknown version is an unknown answer to
   // "can this upterm enforce the join timeout the action gives it?".
   if (!version) {
-    throw new Error(`Could not determine the installed upterm version from: ${output.trim()}. This version of action-upterm requires upterm >= ${floor}.`);
+    throw new Error(`Could not determine the version of ${uptermSource} from: ${output.trim()}. This version of action-upterm requires upterm >= ${floor}.`);
   }
 
   if (!isUptermVersionSupported(version)) {
     throw new Error(
-      `This version of action-upterm requires upterm >= ${floor} (found ${formatVersion(version)}). ` +
+      `This version of action-upterm requires upterm >= ${floor} (found ${formatVersion(version)} in ${uptermSource}). ` +
         'Remove the upterm-version input to use the latest release, or pin owenthereal/action-upterm@v2.0.0 to keep using upterm v0.31, or owenthereal/action-upterm@v1 for anything older.'
     );
   }
@@ -837,7 +865,7 @@ async function uptermHostHelp(): Promise<string> {
 
 /** Where upterm came from, for a message saying it lacks a flag. */
 function uptermOrigin(): string {
-  return `the one installed from ${uptermRepository()} (upterm-version: ${core.getInput('upterm-version') || 'latest'})`;
+  return uptermSource;
 }
 
 /**
