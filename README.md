@@ -60,6 +60,39 @@ If your registered public SSH key differs from your default private SSH key, spe
 
 On GitHub Enterprise Server, the users are looked up on the instance the workflow runs on, not on github.com. The action fetches their keys through the instance's API with the `github-token` input (the job's `github.token` by default) and hands upterm the keys, so the token never reaches the session's environment. If any user's keys cannot be fetched, or a user has none, the step fails rather than start a session the others could not join, or one that was open to anyone.
 
+### Authorize a Key for One Run
+
+`authorized-keys` takes SSH public keys, one per line, and lets them join as well as the users above. Set on its own, it restricts the session to those keys. It suits a key made for a single run, such as one an AI agent generates and passes in when it starts the workflow:
+
+```yaml
+on:
+  workflow_dispatch:
+    inputs:
+      ssh-key:
+        description: Extra SSH public key that may join the session
+        required: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: owenthereal/action-upterm/detached@v2
+      with:
+        limit-access-to-actor: true            # the person who started the run can still join
+        authorized-keys: ${{ inputs.ssh-key }}
+```
+
+```bash
+d=$(mktemp -d) && ssh-keygen -q -t ed25519 -N '' -C "agent-$(date +%s)" -f "$d/key"
+gh workflow run ci.yml --ref my-branch -f ssh-key="$(cat "$d/key.pub")"
+# ...connect with: ssh -i "$d/key" -o IdentitiesOnly=yes <ssh-command target>
+# when finished, end the session, then: rm -rf "$d"
+```
+
+- Pass the key through `with:`, as above, never by writing `${{ inputs.ssh-key }}` into a `run:` script, where it would be pasted into the shell.
+- Each line is `TYPE BASE64 [COMMENT]`, with no `authorized_keys` options: upterm ignores options, so one such as `expiry-time=` would look set and not be enforced. A line with options, or with anything that isn't a public key, fails the step before upterm is downloaded, and a private key pasted by mistake is refused without being logged. The log shows each key's fingerprint, as `ssh-keygen -lf` prints it.
+- The key lasts as long as the session, which [`idle-timeout-minutes` and `end-by`](#session-limits) end; deleting the private key afterwards finishes the job.
+- A public key isn't a secret. Starting a `workflow_dispatch` run needs write access to the repository, which already lets someone change the workflow, so the input adds no access.
+
 ## Use Custom Upterm Server
 
 To host your own Upterm server, follow the instructions for [deployment across various cloud providers](https://github.com/owenthereal/upterm?tab=readme-ov-file#hammer_and_wrench-deployment).

@@ -120,6 +120,7 @@ function baselineInputs(): void {
   when(core.getInput).calledWith('known-hosts').mockReturnValue('@cert-authority myserver ssh-ed25519 AAAATEST');
   when(core.getInput).calledWith('limit-access-to-users').mockReturnValue('');
   when(core.getInput).calledWith('limit-access-to-actor').mockReturnValue('false');
+  when(core.getInput).calledWith('authorized-keys').mockReturnValue('');
   when(core.getInput).calledWith('wait-timeout-minutes').mockReturnValue('');
   when(core.getInput).calledWith('upterm-version').mockReturnValue('');
   when(core.getInput).calledWith('detached').mockReturnValue('false');
@@ -1967,6 +1968,96 @@ describe('upterm GitHub integration', () => {
 
       expect(paginate).not.toHaveBeenCalled();
       expect(launchCall()).toContain("--authorized-user 'github:alice'");
+    });
+  });
+
+  describe('authorized-keys', () => {
+    const launchCall = () => mockedExecShellCommand.mock.calls.map(c => c[0]).find(c => c.includes('upterm host'));
+    const KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAy/GiQFcrTNnpzSUtTl12cyt37vfbvrEdKaf8ecax+X';
+    const KEY_FP = 'SHA256:lU9WFexw0j6kEkGZX1gAa409ITCNKW9EE1S8F5zdOxY';
+    const AUTHORIZED_KEYS = path.join(UPTERM_DATA_DIR, 'config', 'authorized_keys');
+    const originalServerUrl = process.env.GITHUB_SERVER_URL;
+    const originalTriggeringActor = process.env.GITHUB_TRIGGERING_ACTOR;
+
+    beforeEach(() => {
+      Object.defineProperty(process, 'platform', {value: 'linux'});
+      fsWithoutExitFiles();
+      baselineShell(readySession(), endedResponse);
+      process.env.GITHUB_SERVER_URL = 'https://github.com';
+      when(core.getInput).calledWith('authorized-keys').mockReturnValue(`${KEY} agent-run-1\n`);
+    });
+
+    afterEach(() => {
+      if (originalServerUrl === undefined) delete process.env.GITHUB_SERVER_URL;
+      else process.env.GITHUB_SERVER_URL = originalServerUrl;
+      if (originalTriggeringActor === undefined) delete process.env.GITHUB_TRIGGERING_ACTOR;
+      else process.env.GITHUB_TRIGGERING_ACTOR = originalTriggeringActor;
+    });
+
+    it('alone, restricts the session to those keys through an authorized_keys file, and logs their fingerprints', async () => {
+      await run();
+
+      expect(mockFs.writeFileSync).toHaveBeenCalledWith(AUTHORIZED_KEYS, `${KEY} agent-run-1\n`, {mode: 0o600});
+      const cmd = launchCall() as string;
+      expect(cmd).toMatch(/--authorized-keys '[^']*\/config\/authorized_keys'/);
+      expect(cmd).not.toContain('--authorized-user');
+      // The key itself stays off the command line.
+      expect(cmd).not.toContain('AAAAC3Nza');
+      expect(core.info).toHaveBeenCalledWith(`Authorizing a key from authorized-keys: ${KEY_FP} (agent-run-1)`);
+      expect(core.setFailed).not.toHaveBeenCalled();
+    });
+
+    it('adds to the actor on github.com: upterm lets in a guest that either allows', async () => {
+      when(core.getInput).calledWith('limit-access-to-actor').mockReturnValue('true');
+      require('@actions/github').context.actor = 'alice';
+      process.env.GITHUB_TRIGGERING_ACTOR = 'alice';
+      await run();
+
+      const cmd = launchCall() as string;
+      expect(cmd).toContain("--authorized-user 'github:alice'");
+      expect(cmd).toMatch(/--authorized-keys '[^']*\/config\/authorized_keys'/);
+    });
+
+    it('starts a session for its keys when limit-access-to-actor leaves only bots', async () => {
+      when(core.getInput).calledWith('limit-access-to-actor').mockReturnValue('true');
+      require('@actions/github').context.actor = 'dependabot[bot]';
+      process.env.GITHUB_TRIGGERING_ACTOR = 'dependabot[bot]';
+      await run();
+
+      const cmd = launchCall() as string;
+      expect(cmd).toMatch(/--authorized-keys '[^']*\/config\/authorized_keys'/);
+      expect(cmd).not.toContain('--authorized-user');
+      expect(core.warning).not.toHaveBeenCalledWith(expect.stringContaining('No upterm session started'));
+    });
+
+    it("goes in the same file as the users' keys fetched on GHES", async () => {
+      process.env.GITHUB_SERVER_URL = 'https://ghe.example.com';
+      when(core.getInput).calledWith('limit-access-to-users').mockReturnValue('alice');
+      when(core.getInput).calledWith('github-token').mockReturnValue('ghs_token');
+      const paginate = jest.fn(async () => [{key: 'ssh-ed25519 AAAAalice'}]);
+      require('@actions/github').getOctokit.mockReturnValue({paginate, rest: {users: {listPublicKeysForUser: 'listPublicKeysForUser'}}});
+      await run();
+
+      expect(mockFs.writeFileSync).toHaveBeenCalledWith(AUTHORIZED_KEYS, `ssh-ed25519 AAAAalice alice@ghe.example.com\n${KEY} agent-run-1\n`, {mode: 0o600});
+      expect((launchCall() as string).match(/--authorized-keys/g)).toHaveLength(1);
+    });
+
+    it('fails before anything is downloaded for a line that is not a public key', async () => {
+      when(core.getInput).calledWith('authorized-keys').mockReturnValue('-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----');
+      await run();
+
+      expect(core.setFailed).toHaveBeenCalledWith(expect.stringContaining('authorized-keys holds a private key'));
+      expect(core.setFailed).not.toHaveBeenCalledWith(expect.stringContaining('b3BlbnNz'));
+      expect(mockedToolCache.downloadTool).not.toHaveBeenCalled();
+      expect(launchCall()).toBeUndefined();
+    });
+
+    it('unset, writes no authorized_keys file and leaves an unrestricted launch as it was', async () => {
+      when(core.getInput).calledWith('authorized-keys').mockReturnValue('');
+      await run();
+
+      expect(mockFs.writeFileSync).not.toHaveBeenCalledWith(AUTHORIZED_KEYS, expect.anything(), expect.anything());
+      expect(launchCall()).not.toContain('--authorized-keys');
     });
   });
 

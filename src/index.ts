@@ -24,6 +24,7 @@ import {
   waitStatusLine
 } from './session';
 import {knownHostsFor} from './knownHosts';
+import {AuthorizedKey, parseAuthorizedKeys} from './authorizedKeys';
 import {SshCommandStatus} from './commitStatus';
 
 // Constants
@@ -372,6 +373,14 @@ function validateInputs(): void {
   if (knownHosts instanceof Error) throw knownHosts;
 
   sessionLimitsInput();
+  authorizedKeysInput();
+}
+
+/** The authorized-keys input's keys; throws for one that isn't a public key line. */
+function authorizedKeysInput(): AuthorizedKey[] {
+  const keys = parseAuthorizedKeys(core.getInput('authorized-keys') ?? '');
+  if (keys instanceof Error) throw keys;
+  return keys;
 }
 
 /** The session limits this run asks upterm for. */
@@ -439,13 +448,17 @@ export async function run() {
     validateInputs();
 
     // Not a failure: this step usually runs under if: failure(), where a Dependabot
-    // run's only actor is a bot. And never a launch: with no --authorized-user,
-    // upterm would let in anyone holding the connect string.
+    // run's only actor is a bot. And never a launch: with no --authorized-user
+    // and no key, upterm would let in anyone holding the connect string.
     const allowedUsers = getAllowedUsers();
-    if (core.getInput('limit-access-to-actor') === 'true' && allowedUsers.length === 0) {
-      core.warning('No upterm session started: limit-access-to-actor left no one to authorize, because bot accounts have no SSH keys. Re-run the job to be authorized yourself, or list users in limit-access-to-users.');
+    const extraKeys = authorizedKeysInput();
+    if (core.getInput('limit-access-to-actor') === 'true' && allowedUsers.length === 0 && extraKeys.length === 0) {
+      core.warning(
+        'No upterm session started: limit-access-to-actor left no one to authorize, because bot accounts have no SSH keys. Re-run the job to be authorized yourself, list users in limit-access-to-users, or give keys in authorized-keys.'
+      );
       return;
     }
+    for (const key of extraKeys) core.info(`Authorizing a key from authorized-keys: ${key.fingerprint}${key.comment ? ` (${key.comment})` : ''}`);
 
     // Before anything is downloaded: posting the first status is the
     // opt-in's permission check, and it fails the step.
@@ -460,7 +473,7 @@ export async function run() {
     assertAllowExecSupported(help);
     const limits = supportedSessionLimits(requested, help);
     const continueFilesAtLaunch = snapshotContinueFiles();
-    const session = await startUptermSession(allowedUsers, limits);
+    const session = await startUptermSession(allowedUsers, extraKeys, limits);
     await sshStatus?.ready(session.sshCommand ?? '');
     sshStatusReady = true;
 
@@ -788,7 +801,11 @@ function enterpriseHost(): string | null {
 }
 
 /**
- * The flags that limit who can join, as a CLI suffix; none for no users.
+ * The flags that limit who can join, as a CLI suffix; none for no users and no
+ * keys.
+ *
+ * authorized-keys' keys go in an authorized_keys file, --authorized-keys, which
+ * upterm combines with --authorized-user: a guest with either gets in.
  *
  * github.com: --authorized-user github:NAME, and upterm fetches the keys.
  *
@@ -803,20 +820,30 @@ function enterpriseHost(): string | null {
  * upterm does for --authorized-user: a partial set could narrow "only alice
  * and bob" to "only alice" without anyone noticing.
  */
-async function authorizationFlags(allowedUsers: string[], configDir: string, configDirArg: string): Promise<string> {
-  if (allowedUsers.length === 0) return '';
+async function authorizationFlags(allowedUsers: string[], extraKeys: AuthorizedKey[], configDir: string, configDirArg: string): Promise<string> {
+  const {flags, lines} = await userAuthorization(allowedUsers);
+  lines.push(...extraKeys.map(key => key.line));
+  if (lines.length === 0) return flags;
+
+  fs.writeFileSync(path.join(configDir, 'authorized_keys'), lines.join('\n') + '\n', {mode: 0o600});
+  return `${flags} --authorized-keys ${shellEscape(`${configDirArg}/authorized_keys`)}`;
+}
+
+/** The users' part of authorizationFlags(): --authorized-user flags, or the authorized_keys lines fetched on GHES. */
+async function userAuthorization(allowedUsers: string[]): Promise<{flags: string; lines: string[]}> {
+  const lines: string[] = [];
+  if (allowedUsers.length === 0) return {flags: '', lines};
 
   const host = enterpriseHost();
-  if (!host) return allowedUsers.map(user => ` --authorized-user ${shellEscape(`github:${user}`)}`).join('');
+  if (!host) return {flags: allowedUsers.map(user => ` --authorized-user ${shellEscape(`github:${user}`)}`).join(''), lines};
 
   const token = core.getInput('github-token') || process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '';
   if (!token) {
     core.warning(`No github-token for ${host}: upterm will fetch SSH keys anonymously, which fails on an instance in private mode.`);
-    return allowedUsers.map(user => ` --authorized-user ${shellEscape(`github:${user}@${host}`)}`).join('');
+    return {flags: allowedUsers.map(user => ` --authorized-user ${shellEscape(`github:${user}@${host}`)}`).join(''), lines};
   }
 
   const octokit = github.getOctokit(token);
-  const lines: string[] = [];
   const failures: string[] = [];
   for (const username of allowedUsers) {
     try {
@@ -834,9 +861,7 @@ async function authorizationFlags(allowedUsers: string[], configDir: string, con
   if (failures.length) {
     throw new Error(`Could not authorize every user in limit-access-to-users / limit-access-to-actor:\n  ${failures.join('\n  ')}`);
   }
-
-  fs.writeFileSync(path.join(configDir, 'authorized_keys'), lines.join('\n') + '\n', {mode: 0o600});
-  return ` --authorized-keys ${shellEscape(`${configDirArg}/authorized_keys`)}`;
+  return {flags: '', lines};
 }
 
 /** ` --allow-exec` with allow-exec, nothing otherwise. */
@@ -944,7 +969,7 @@ function launchJoinTimeoutFlag(): string {
  * outlives this step on every platform without help (see the Windows notes in
  * ARCHITECTURE.md), and the runner's orphan sweep reaps it at the end of the job.
  */
-async function launchSession(uptermServer: string, allowedUsers: string[], limits: SessionLimits): Promise<SessionInfo> {
+async function launchSession(uptermServer: string, allowedUsers: string[], extraKeys: AuthorizedKey[], limits: SessionLimits): Promise<SessionInfo> {
   const dirs = getUptermDirs();
   fs.mkdirSync(dirs.runtime, {recursive: true});
   fs.mkdirSync(dirs.state, {recursive: true});
@@ -973,7 +998,7 @@ async function launchSession(uptermServer: string, allowedUsers: string[], limit
   const sessionRcArg = `${xdg.config}/session.bashrc`;
   const sessionLoopArg = `${xdg.config}/session.sh`;
 
-  const auth = await authorizationFlags(allowedUsers, dirs.config, xdg.config);
+  const auth = await authorizationFlags(allowedUsers, extraKeys, dirs.config, xdg.config);
   // The runner hands this process its inputs as INPUT_* variables, and the
   // daemon passes its environment on to the hosted shell: left in place,
   // github-token (the job's token by default) would be readable by every
@@ -1153,8 +1178,8 @@ async function outputSshCommand(session: SessionInfo, limits: string[]): Promise
   return sshCommand;
 }
 
-async function startUptermSession(allowedUsers: string[], limits: SessionLimits): Promise<SessionInfo> {
-  const session = await launchSession(core.getInput('upterm-server'), allowedUsers, limits);
+async function startUptermSession(allowedUsers: string[], extraKeys: AuthorizedKey[], limits: SessionLimits): Promise<SessionInfo> {
+  const session = await launchSession(core.getInput('upterm-server'), allowedUsers, extraKeys, limits);
   const lines = limitsLines(limits, getSessionName());
   await outputSshCommand(session, lines);
   for (const line of lines) core.info(line);
